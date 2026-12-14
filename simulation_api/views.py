@@ -2,6 +2,7 @@ import threading
 import uuid
 import logging
 import time
+from pathlib import Path
 from datetime import datetime
 from datetime import timezone as dt_timezone
 from django.utils import timezone
@@ -18,6 +19,39 @@ from src.simulation.engine import SimulationEngine
 # ====== [新增] 全局引擎注册表 ======
 # 用于在同一个进程中，将 Django 的 HTTP 请求转交给正运行于后台线程的引擎实例
 GLOBAL_ENGINES = {}
+
+
+def _cache_prediction_chunk(engine, payload):
+    """Keep the most recent complete, already-filtered prediction for reconnects."""
+    index = payload.get("chunk_index")
+    total = payload.get("total_chunks")
+    if index == 1:
+        engine._dashboard_prediction_chunks = []
+        engine._dashboard_prediction_total = total
+    chunks = getattr(engine, "_dashboard_prediction_chunks", None)
+    if (
+        not isinstance(index, int)
+        or not isinstance(total, int)
+        or total < 1
+        or chunks is None
+        or total != getattr(engine, "_dashboard_prediction_total", None)
+        or index != len(chunks) + 1
+        or index > total
+    ):
+        logger.warning("Ignoring incomplete or out-of-order prediction chunk %s/%s", index, total)
+        engine._dashboard_prediction_chunks = None
+        return
+    chunks.append(payload)
+    if index == total:
+        engine.latest_prediction_dashboard = {
+            "ConstellationId": payload.get("ConstellationId"),
+            "Inference_time": payload.get("Inference_time"),
+            "LinksPredTopology": [
+                step for chunk in chunks for step in chunk.get("LinksPredTopology", [])
+            ],
+        }
+        engine._dashboard_prediction_chunks = None
+
 
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -39,6 +73,10 @@ LIGHT_SPEED_KM_S = 299792.458
 # 轻量内存缓存，避免两个面板短时间重复触发同一批计算
 REPORT_CACHE = {}
 REPORT_CACHE_TTL_SECONDS = 30
+CORRELATION_SAMPLE_3600 = (
+    Path(__file__).resolve().parent.parent
+    / "src/algos/data_generation/models/correlation_latest_sample_3600.json"
+)
 
 DATA_GEN_JOBS = {}
 DATA_GEN_DATASETS = {}
@@ -773,6 +811,10 @@ class SimulationControlView(APIView):
                 group_name = f"sim_stream_{sim_id}"
                 
                 def ws_notify(msg_type, payload):
+                    if msg_type == "link_prediction_result":
+                        _cache_prediction_chunk(engine, payload)
+                    elif msg_type == "topology_reconstruction_result":
+                        engine.latest_topology_dashboard = payload
                     if channel_layer:
                         async_to_sync(channel_layer.group_send)(
                             group_name,
@@ -850,6 +892,12 @@ class CorrelationLatestView(APIView):
     def get(self, request, *args, **kwargs):
         constellation_id = str(request.query_params.get("constellation_id", "3600"))
         try:
+            if constellation_id == "3600":
+                with CORRELATION_SAMPLE_3600.open(encoding="utf-8") as sample_file:
+                    correlation = json.load(sample_file)
+                if not isinstance(correlation, dict) or str(correlation.get("constellationId")) != constellation_id:
+                    raise ValueError("关联报告的星座 ID 不匹配")
+                return Response(correlation, status=status.HTTP_200_OK)
             _, correlation = _build_reports(constellation_id)
             return Response(correlation, status=status.HTTP_200_OK)
         except Exception as exc:
@@ -875,12 +923,6 @@ class CapacityLatestView(APIView):
             if latest:
                 return Response(latest, status=status.HTTP_200_OK)
 
-        # 兜底：当指定星座实例不存在时，返回任一正在运行引擎中的最近结果。
-        for fallback_engine in GLOBAL_ENGINES.values():
-            latest = getattr(fallback_engine, "latest_capacity_evaluation", None)
-            if latest:
-                return Response(latest, status=status.HTTP_200_OK)
-
         return Response(
             {
                 "error": "capacity evaluation result not ready",
@@ -888,6 +930,76 @@ class CapacityLatestView(APIView):
             },
             status=status.HTTP_404_NOT_FOUND,
         )
+
+
+class LinkPredictionLatestView(APIView):
+    """Return independent prediction and accuracy snapshots for a running simulation."""
+
+    def get(self, request, *args, **kwargs):
+        sim_id = request.query_params.get("simulation_id", "sim_3600")
+        engine = GLOBAL_ENGINES.get(sim_id)
+        if engine is None:
+            return Response({"error": "simulation is not running"}, status=status.HTTP_404_NOT_FOUND)
+        return Response({
+            "prediction": getattr(engine, "latest_prediction_dashboard", None),
+            "accuracy": getattr(engine, "_last_prediction_accuracy", None),
+        })
+
+
+class LinkPredictionLinkView(APIView):
+    """Return one link across the latest prediction horizon."""
+
+    def get(self, request, *args, **kwargs):
+        src = request.query_params.get("src", "")
+        dst = request.query_params.get("dst", "")
+        forecast_timestamp = request.query_params.get("forecast_timestamp")
+        if (not src.isascii() or not src.isdecimal() or len(src) > 10
+                or not dst.isascii() or not dst.isdecimal() or len(dst) > 10
+                or int(src) == int(dst) or not forecast_timestamp):
+            return Response({"error": "invalid link or forecast timestamp"}, status=status.HTTP_400_BAD_REQUEST)
+        src, dst = str(int(src)), str(int(dst))
+        engine = GLOBAL_ENGINES.get(request.query_params.get("simulation_id", "sim_3600"))
+        if engine is None:
+            return Response({"error": "simulation is not running"}, status=status.HTTP_404_NOT_FOUND)
+        prediction = getattr(engine, "latest_prediction_result", None) or {}
+        steps = prediction.get("LinksPredTopology") or []
+        if not steps:
+            return Response({"error": "prediction is not ready"}, status=status.HTTP_404_NOT_FOUND)
+        if str(steps[0].get("Timestamp")) != forecast_timestamp:
+            return Response({"error": "prediction has changed"}, status=status.HTTP_409_CONFLICT)
+
+        fields = (
+            "Capacity", "Survival", "HeatValue", "PredFlow", "LinkAvailability",
+            "AchievableRate", "AchievableRateValid", "DelayJitter", "DelayJitterValid",
+            "PredictionValid",
+        )
+
+        def find_link(topology, source, destination):
+            for item in topology.get(source, []):
+                if isinstance(item, (list, tuple)) and len(item) >= 2 and str(item[0]) == destination:
+                    return item[1]
+            return None
+
+        result = []
+        for step in steps:
+            topology = step.get("Topology") or {}
+            metrics = find_link(topology, src, dst)
+            if metrics is None:
+                metrics = find_link(topology, dst, src)
+            selected = {field: metrics[field] for field in fields if field in metrics} if isinstance(metrics, dict) else None
+            result.append({"timestamp": step.get("Timestamp"), "metrics": selected})
+        return Response({"forecast_timestamp": forecast_timestamp, "steps": result})
+
+
+class TopologyReconstructionLatestView(APIView):
+    """Return the latest lightweight reconstruction result for reconnects."""
+
+    def get(self, request, *args, **kwargs):
+        sim_id = request.query_params.get("simulation_id", "sim_3600")
+        engine = GLOBAL_ENGINES.get(sim_id)
+        if engine is None:
+            return Response({"error": "simulation is not running"}, status=status.HTTP_404_NOT_FOUND)
+        return Response({"reconstruction": getattr(engine, "latest_topology_dashboard", None)})
 
 
 class DataGenerationDatasetsView(APIView):

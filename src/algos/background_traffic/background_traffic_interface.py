@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import time
 from typing import Any, Dict, List
+from src import config
 
 from .flow_allocation import allocate_upload_flows, satellite_positions, topology_edges
 from .relay_routing import calculate_background_routing
@@ -50,6 +51,11 @@ def background_traffic_generation(topology_state, node_state, timestamp):
         node_state.sat_list[sat_id].flow = total
         sat_flows.append([sat_id, up, total])
 
+    background = config.BACKGROUND_TRAFFIC_OVERRIDES.get(
+        config.CONSTELLATION_ID, {}
+    )
+    flow_cap = background.get("current_flow_cap_gbps", float("inf"))
+
     new_topology = topology_state.new_topology
     # 本周期没有承载中继流量的链路清零，避免沿用上一周期的流量
     for links in new_topology.values():
@@ -58,7 +64,9 @@ def background_traffic_generation(topology_state, node_state, timestamp):
     for src_id, dst_id, flow in link_flows:
         links = new_topology.get(str(src_id))
         if links and str(dst_id) in links:
-            links[str(dst_id)].current_flow = flow
+            #links[str(dst_id)].current_flow = flow
+            links[str(dst_id)].current_flow = min(flow, flow_cap)
+
 
     return topology_state, node_state, [sat_flows, link_flows], utc_str
 

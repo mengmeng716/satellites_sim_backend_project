@@ -75,13 +75,23 @@ def calculate_background_routing(
         dist = float(np.linalg.norm(sat_ecef[u_idx] - sat_ecef[v_idx]))
         edges.append((u_idx, v_idx, {"dist": dist, "load": 0.0}))
 
+    background = config.BACKGROUND_TRAFFIC_OVERRIDES.get(
+        config.CONSTELLATION_ID, {}
+    )
+
+
     gs_indices = None
     has_gs = num_gs > 0
     if has_gs:
         gs_tree = cKDTree(gs_ecef)
         dists, gs_indices = gs_tree.query(sat_ecef, k=1)
         gs_start = num_sats
-        max_range = float(getattr(config, "MAX_SLANT_RANGE_KM", 1200.0))
+        # max_range = float(getattr(config, "MAX_SLANT_RANGE_KM", 1200.0))
+        max_range = float(background.get(
+            "max_slant_range_km",
+            getattr(config, "MAX_SLANT_RANGE_KM", 1200.0),
+        ))
+
         for sat_idx, (dist, gs_idx) in enumerate(zip(dists, gs_indices)):
             if dist <= max_range:
                 edges.append((sat_idx, gs_start + gs_idx,
@@ -95,7 +105,12 @@ def calculate_background_routing(
     if not has_gs:
         return [round(x, 3) for x in sat_total_loads], []
 
-    link_capacity = float(getattr(config, "MAX_LINK_SPEED_GBPS", DEFAULT_LINK_CAPACITY_GBPS))
+    # link_capacity = float(getattr(config, "MAX_LINK_SPEED_GBPS", DEFAULT_LINK_CAPACITY_GBPS))
+    link_capacity = float(background.get(
+        "routing_reference_gbps",
+        getattr(config, "MAX_LINK_SPEED_GBPS", DEFAULT_LINK_CAPACITY_GBPS),
+    ))
+
     weight_fn = _dynamic_weight_fn(link_capacity)
 
     tasks = [(idx, float(sat_upload_flows[idx])) for idx in range(num_sats)

@@ -103,7 +103,7 @@ MIN_SRC_DST_LAT_DIFF_DEG = 20.0   # 源-目的卫星对的最小纬度差阈值�
 MIN_SRC_DST_LON_DIFF_DEG = 20.0   # 源-目的卫星对的最小经度差阈值（度）
 
 # Satellite node load
-MAX_NODE_FLOW_GBPS = 400.0
+MAX_NODE_FLOW_GBPS = 800.0
 
 # Satellite baseline capability
 DEFAULT_STORAGE = 1000.0
@@ -123,9 +123,22 @@ MAX_TIME_FACTOR = 1.0
 # Constellations: tle file, height(km), inclination, planes, sats/plane, phase factor,
 # max_slant_range_km, traffic_scale_factor, min_src_dst_lat_diff_deg, min_src_dst_lon_diff_deg, link_availability_threshold
 CONSTELLATION_CONFIGS = {
-    '3600': ('Delta_60_60_58_500_23.txt', 500, 58, 60, 60, 23, 2000.0, 5, 20.0, 20.0, 0.9),
+    '3600': ('Delta_60_60_58_500_23.txt', 500, 58, 60, 60, 23, 2000.0, 10, 20.0, 20.0, 0.9),
     '432': ('Delta_24_18_50_1150_5.txt', 1150, 50, 24, 18, 5, 4000.0, 5, 40.0, 40.0, 0.8),
 }
+
+
+BACKGROUND_TRAFFIC_OVERRIDES = {
+    '3600': {
+        'max_slant_range_km': 1200.0,
+        'routing_reference_gbps': 25.0,
+        'current_flow_cap_gbps': 25.0,
+    },
+    '432': {
+        'max_slant_range_km': 2400.0,   # 背景流量星地可见斜距（轨道 1150 km，最低仰角约 19.6°）
+    },
+}
+
 SELECTED_CONSTELLATION_ID = '3600'
 
 

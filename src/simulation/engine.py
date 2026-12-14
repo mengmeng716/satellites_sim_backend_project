@@ -1,3 +1,4 @@
+import os
 import time
 import threading
 import datetime
@@ -41,6 +42,26 @@ from src.simulation.data_model import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _ensure_console_logging():
+    """Django 未配置 LOGGING 时，engine 与链路预测接口的 INFO 日志会被丢弃。
+    这里只给这两个 logger 挂一个输出到 stderr 的 handler（不改其它模块、不改 Django 配置），
+    让 [LinkPredictionAccuracy] / [Macro] / [LinkPredictor] 等日志进入 .dev_backend.log。"""
+    level = getattr(logging, str(getattr(config, "LOGGING_LEVEL", "INFO")).upper(), logging.INFO)
+    fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    for name in (__name__, "src.algos.link_prediction.prediction_interface"):
+        lg = logging.getLogger(name)
+        if not any(getattr(h, "_engine_console", False) for h in lg.handlers):
+            h = logging.StreamHandler()          # stderr，无缓冲
+            h.setFormatter(fmt)
+            h._engine_console = True
+            lg.addHandler(h)
+        lg.setLevel(level)
+        lg.propagate = False                      # 避免与将来配置的根 handler 重复输出
+
+
+_ensure_console_logging()
 
 CAPACITY_V2_EMIT_LEGACY_ONLY = bool(getattr(config, "CAPACITY_V2_EMIT_LEGACY_ONLY", True))
 
@@ -135,6 +156,7 @@ class SimulationEngine:
 
         self._active_prediction_accuracy = None
         self._pending_prediction_accuracy = None
+        self._last_prediction_accuracy = None   # 最近一个已完成窗口的精度汇总，回填给下一次预测结果
         self._last_node_flow_by_sat = {}
         self._link_history_by_key = {}
         self._cum_flow_gb_by_key = {}
@@ -564,6 +586,8 @@ class SimulationEngine:
                         return [_recursive_dict(v) for v in obj]
                     return obj
                     
+                if msg_type == "topology_reconstruction_result" and isinstance(data, dict):
+                    data = {key: value for key, value in data.items() if key != "newTopology"}
                 data = _recursive_dict(data)
 
                 if msg_type == "link_prediction_result":
@@ -598,11 +622,7 @@ class SimulationEngine:
                         for step_data in data["LinksPredTopology"]:
                             load_links_for_step = []
                             step_baseline_precision = _to_float_or_none(step_data.get("BaselinePrecision"))
-                            if step_baseline_precision is None:
-                                step_baseline_precision = 0.0
                             step_scfe_precision = _to_float_or_none(step_data.get("SCFEPrecision"))
-                            if step_scfe_precision is None:
-                                step_scfe_precision = 0.0
 
                             for src_sat_str, dst_sat_str, metrics in _iter_topology_links(step_data.get("Topology", {})):
                                 if not isinstance(metrics, dict):
@@ -611,14 +631,17 @@ class SimulationEngine:
                                     "src": src_sat_str,
                                     "dst": dst_sat_str,
                                     "metrics": {
-                                        "HeatValue": metrics.get("HeatValue", 0.0),
+                                        "HeatValue": metrics.get("HeatValue"),
                                         "QueueDelay": metrics.get("QueueDelay", 0.0),
-                                        "LinkAvailability": metrics.get("LinkAvailability", 1.0),
-                                        "Survival": metrics.get("Survival", 1.0),
-                                        "Capacity": metrics.get("Capacity", 10.0),
-                                        "PredFlow": metrics.get("PredFlow", 0.0),
-                                        "AchievableRate": metrics.get("AchievableRate", 0.0),
-                                        "DelayJitter": metrics.get("DelayJitter", 0.0),
+                                        "LinkAvailability": metrics.get("LinkAvailability"),
+                                        "Survival": metrics.get("Survival"),
+                                        "Capacity": metrics.get("Capacity"),
+                                        "PredFlow": metrics.get("PredFlow"),
+                                        "AchievableRate": metrics.get("AchievableRate"),
+                                        "AchievableRateValid": metrics.get("AchievableRateValid", False),
+                                        "DelayJitter": metrics.get("DelayJitter"),
+                                        "DelayJitterValid": metrics.get("DelayJitterValid", False),
+                                        "PredictionValid": metrics.get("PredictionValid"),
                                     }
                                 }
                                 load_links_for_step.append(link_item)
@@ -636,14 +659,17 @@ class SimulationEngine:
                                 # 真正按预测负载排序后发送 Top50，前端取 Top5 做“最大负载链路前5”。
                                 selected_links = load_links_for_step[:50]
 
-                            if selected_links:
-                                hot_links_topology.append({
-                                    "Timestamp": step_data.get("Timestamp"),
-                                    "HotLinks": selected_links,
-                                    "Mode": mode,
-                                    "BaselinePrecision": step_baseline_precision,
-                                    "SCFEPrecision": step_scfe_precision,
-                                })
+                            hot_links_topology.append({
+                                "Timestamp": step_data.get("Timestamp"),
+                                "HotLinks": selected_links,
+                                "Mode": mode,
+                                "BaselinePrecision": step_baseline_precision,
+                                "SCFEPrecision": step_scfe_precision,
+                                "NetworkAverageHeadroomScore": _to_float_or_none(
+                                    step_data.get("NetworkAverageHeadroomScore")
+                                ),
+                                "NetworkHealth": step_data.get("NetworkHealth"),
+                            })
                     
                     import json
                     # 将预测步长分为每次5个步长的块进行分批发送，既不截断也不撑爆 WebSocket
@@ -695,9 +721,8 @@ class SimulationEngine:
             self._sync_topology_load_metrics_locked()
             self._sync_timestamps_locked(current_utc)
             
-            # --- 构造批量数据推入 Celery 落库字典 ---
+            # --- 构造实时链路增量并推送前端 ---
             try:
-                from simulation_api.db_services import save_realtime_link_states
                 c_id = self.topology_state.constellation_id
                 t_ms = self.topology_state.timestamp
                 
@@ -706,7 +731,6 @@ class SimulationEngine:
                     self._last_notified_links.clear()
                     self._last_full_sync_tick = self.current_time // 15
 
-                link_list = []
                 delta_links = []
                 for src_id, links in self.topology_state.new_topology.items():
                     for dst_id, attr in links.items():
@@ -761,8 +785,6 @@ class SimulationEngine:
                                 "AchievableRate": attr.achievable_rate,
                                 "LoadFluctuation": attr.load_fluctuation,
                             }
-                            link_list.append(link_dict)
-                            
                             # 计算增量供前端更新
                             link_key = f"{src_id}_{dst_id}"
                             hash_val = hash(
@@ -776,27 +798,23 @@ class SimulationEngine:
                                 delta_links.append(link_dict)
                                 self._last_notified_links[link_key] = hash_val
 
-                if link_list:
+                if delta_links:
                     # 将更新时刻的 **链路增量** 状态通过 WebSocket 实时推送前端，防止数据过大
-                    if delta_links:
-                        # 【新增】基于前端要求，针对链路增量进行分片限制（最大500条/片），防止 WebSocket 超限断开
-                        chunk_size = 500
-                        total_chunks = (len(delta_links) + chunk_size - 1) // chunk_size
-                        for i in range(0, len(delta_links), chunk_size):
-                            chunk = delta_links[i:i + chunk_size]
-                            chunk_idx = (i // chunk_size) + 1
-                            self.notify_backend("topology_state_update", {
-                                "constellation_id": c_id,
-                                "timestamp": t_ms,
-                                "links": chunk,
-                                "chunk_index": chunk_idx,
-                                "total_chunks": total_chunks
-                            })
-                    
-                    # 数据库始终落库完整数据
-                    save_realtime_link_states.delay(c_id, t_ms, link_list)
+                    # 针对链路增量进行分片限制（最大500条/片），防止 WebSocket 超限断开
+                    chunk_size = 500
+                    total_chunks = (len(delta_links) + chunk_size - 1) // chunk_size
+                    for i in range(0, len(delta_links), chunk_size):
+                        chunk = delta_links[i:i + chunk_size]
+                        chunk_idx = (i // chunk_size) + 1
+                        self.notify_backend("topology_state_update", {
+                            "constellation_id": c_id,
+                            "timestamp": t_ms,
+                            "links": chunk,
+                            "chunk_index": chunk_idx,
+                            "total_chunks": total_chunks
+                        })
             except Exception as e:
-                logger.error(f"[Engine] Async topology save failed: {e}")
+                logger.error(f"[Engine] 实时拓扑推送失败: {e}")
 
         # print(f"[{self.current_time}s] 拓扑状态已更新")
 
@@ -812,9 +830,8 @@ class SimulationEngine:
             self._sync_node_load_metrics_locked()
             self._sync_timestamps_locked(current_utc)
             
-            # --- 构造批量数据推入 Celery 落库字典 ---
+            # --- 构造实时节点状态并推送前端 ---
             try:
-                from simulation_api.db_services import save_realtime_node_states
                 c_id = self.node_state.constellation_id
                 t_ms = self.node_state.timestamp
                 
@@ -843,11 +860,8 @@ class SimulationEngine:
                         "timestamp": t_ms,
                         "nodes": node_list
                     })
-                    
-                    # 数据库始终落库完整数据
-                    save_realtime_node_states.delay(c_id, t_ms, node_list)
             except Exception as e:
-                logger.error(f"[Engine] Async node state save failed: {e}")
+                logger.error(f"[Engine] 实时节点状态推送失败: {e}")
 
         # print(f"[{self.current_time}s] 节点状态已更新")
 
@@ -1254,6 +1268,7 @@ class SimulationEngine:
             actual_availability_by_link,
             actual_flow_by_link,
         )
+        self._dump_prediction_frame(current_utc, features, link_index)
 
         return {
             "features": features,
@@ -1261,6 +1276,25 @@ class SimulationEngine:
             "link_availability": actual_availability_by_link,
 
         }
+
+    def _dump_prediction_frame(self, current_utc, features, link_index):
+        """调试用：设置环境变量 SIM_PRED_DUMP_DIR 时，把每帧原样特征存成 npz（默认关闭，不影响任何逻辑）。"""
+        dump_dir = os.environ.get("SIM_PRED_DUMP_DIR")
+        if not dump_dir:
+            return
+        try:
+            os.makedirs(dump_dir, exist_ok=True)
+            name = f"frame_{int(self.current_time):06d}.npz"
+            np.savez(
+                os.path.join(dump_dir, name),
+                features=features,
+                link_index=np.asarray(link_index, dtype=str).reshape(-1, 2),
+                utc=current_utc.isoformat(),
+                sim_time=int(self.current_time),
+                max_link_speed=float(getattr(config, "MAX_LINK_SPEED_GBPS", 100.0)),
+            )
+        except Exception as exc:
+            logger.warning(f"[{self.current_time}s] [Dump] 保存预测帧失败: {exc}")
     
     def _link_availability_threshold(self):
         return self._clamp01(
@@ -1382,7 +1416,19 @@ class SimulationEngine:
 
         return predicted_by_timestamp
 
-    def _start_prediction_accuracy_if_applicable(self, predicted_links, reconstruction_result):
+    def _start_prediction_accuracy_if_applicable(
+        self,
+        predicted_links,
+        reconstruction_result,
+        input_window=None,
+        link_index=None,
+    ):
+        """登记本宏周期的预测，等待后续微周期真值帧逐帧计算精度。
+
+        SCFE 与 Baseline（LSTM）的预测均来自 LinkPredictor.predict 返回的
+        _debug_info["flow_forecasts_gbps"]，同一输入窗口、同一时间戳、同一链路集合，
+        engine 用同一真值和同一容差对两者计分。input_window / link_index 仅为兼容旧调用保留。
+        """
         self._active_prediction_accuracy = None
         if not predicted_links:
             return
@@ -1400,6 +1446,14 @@ class SimulationEngine:
 
         predicted_by_timestamp = self._extract_predicted_availability_by_timestamp(predicted_links)
         baseline_flow_by_ts, scfe_flow_by_ts = self._extract_predicted_flow_by_timestamp(predicted_links)
+        forecasts = (predicted_links.get("_debug_info") or {}).get("flow_forecasts_gbps") or {}
+        baseline_model = forecasts.get("baseline_model", "unknown")
+        if not baseline_flow_by_ts:
+            logger.warning(
+                f"[{self.current_time}s] [LinkPredictionAccuracy] 预测结果中没有 Baseline 预测，"
+                "本窗口只统计 SCFE。"
+            )
+
         expected_timestamps = set(predicted_by_timestamp.keys()) | set(baseline_flow_by_ts.keys()) | set(scfe_flow_by_ts.keys())
         if not expected_timestamps:
             logger.info(
@@ -1407,6 +1461,32 @@ class SimulationEngine:
                 "samples to evaluate."
             )
             return
+
+        # 时间戳 -> 预测步序号（0 起），用于分步统计
+        step_by_ts = {}
+        for step, ts in enumerate(predicted_links.get("Timestamp") or []):
+            try:
+                step_by_ts[self._prediction_timestamp_key(ts)] = step
+            except Exception:
+                continue
+        horizon = max(len(step_by_ts), 1)
+
+        # 带载链路：预测时刻最近一帧流量 > 0（与接口原首步评估口径一致）
+        loaded_links = set()
+        hist_last = (predicted_links.get("_debug_info") or {}).get("hist_last")
+        link_rows = forecasts.get("link_index") or []
+        try:
+            hist_last_arr = np.asarray(hist_last, dtype=np.float64)
+            if hist_last_arr.ndim == 1 and hist_last_arr.shape[0] == len(link_rows):
+                for row, link in enumerate(link_rows):
+                    value = hist_last_arr[row]
+                    if math.isfinite(value) and value > 0.0:
+                        loaded_links.add((str(link[0]), str(link[1])))
+        except Exception:
+            loaded_links = set()
+
+        def _counter():
+            return {"correct": 0, "total": 0, "abs_err": 0.0}
 
         threshold = self._link_availability_threshold()
         tolerance = self._flow_precision_tolerance_gbps()
@@ -1416,23 +1496,33 @@ class SimulationEngine:
             "window_end": self.current_time + int(getattr(config, "MACRO_PERIOD_SECONDS", 30)),
             "threshold": threshold,
             "tolerance_gbps": tolerance,
+            "baseline_model": baseline_model,
             "predicted_by_timestamp": predicted_by_timestamp,
             "baseline_flow_by_ts": baseline_flow_by_ts,
             "scfe_flow_by_ts": scfe_flow_by_ts,
+            "step_by_ts": step_by_ts,
+            "horizon": horizon,
+            "loaded_links": loaded_links,
             "expected_timestamps": expected_timestamps,
             "evaluated_timestamps": set(),
             "frame_results": [],
             "correct": 0,
             "total": 0,
-            "baseline_correct": 0,
-            "baseline_total": 0,
-            "scfe_correct": 0,
-            "scfe_total": 0,
+            # 全部链路、全部预测步
+            "baseline": _counter(),
+            "scfe": _counter(),
+            # 带载链路、全部预测步
+            "baseline_loaded": _counter(),
+            "scfe_loaded": _counter(),
+            # 分步（全部链路）
+            "baseline_steps": [_counter() for _ in range(horizon)],
+            "scfe_steps": [_counter() for _ in range(horizon)],
         }
         logger.info(
             f"[{self.current_time}s] [LinkPredictionAccuracy] Start evaluating "
             f"{len(expected_timestamps)} predicted frames with "
-            f"threshold={threshold:.3f}, tolerance={tolerance:.3f}Gbps."
+            f"threshold={threshold:.3f}, tolerance={tolerance:.3f}Gbps, "
+            f"baseline={baseline_model}, loaded_links={len(loaded_links)}."
         )
 
     def _evaluate_prediction_availability_frame(self, timestamp, actual_availability_by_link, actual_flow_by_link=None):
@@ -1463,34 +1553,44 @@ class SimulationEngine:
         baseline_map = active["baseline_flow_by_ts"].get(timestamp_key) or {}
         scfe_map = active["scfe_flow_by_ts"].get(timestamp_key) or {}
         tolerance = float(active.get("tolerance_gbps", 0.0))
-        baseline_correct = 0
-        baseline_total = 0
-        scfe_correct = 0
-        scfe_total = 0
         actual_flow_by_link = actual_flow_by_link or {}
+        loaded_links = active.get("loaded_links") or set()
+        step = active.get("step_by_ts", {}).get(timestamp_key)
 
-        for link_key, predicted_flow in baseline_map.items():
-            actual_flow = actual_flow_by_link.get(link_key)
-            if actual_flow is None:
-                continue
-            baseline_total += 1
-            baseline_correct += int(abs(predicted_flow - actual_flow) <= tolerance)
+        def _score(pred_map, overall, loaded, steps):
+            frame_correct = 0
+            frame_total = 0
+            step_counter = steps[step] if step is not None and 0 <= step < len(steps) else None
+            for link_key, predicted_flow in pred_map.items():
+                actual_flow = actual_flow_by_link.get(link_key)
+                if actual_flow is None:
+                    continue
+                err = abs(predicted_flow - actual_flow)
+                hit = int(err <= tolerance)
+                frame_correct += hit
+                frame_total += 1
+                targets = [overall]
+                if step_counter is not None:
+                    targets.append(step_counter)
+                if link_key in loaded_links:
+                    targets.append(loaded)
+                for counter in targets:
+                    counter["correct"] += hit
+                    counter["total"] += 1
+                    counter["abs_err"] += err
+            return frame_correct, frame_total
 
-        for link_key, predicted_flow in scfe_map.items():
-            actual_flow = actual_flow_by_link.get(link_key)
-            if actual_flow is None:
-                continue
-            scfe_total += 1
-            scfe_correct += int(abs(predicted_flow - actual_flow) <= tolerance)
-
-        active["baseline_correct"] += baseline_correct
-        active["baseline_total"] += baseline_total
-        active["scfe_correct"] += scfe_correct
-        active["scfe_total"] += scfe_total
+        baseline_correct, baseline_total = _score(
+            baseline_map, active["baseline"], active["baseline_loaded"], active["baseline_steps"]
+        )
+        scfe_correct, scfe_total = _score(
+            scfe_map, active["scfe"], active["scfe_loaded"], active["scfe_steps"]
+        )
 
         active["evaluated_timestamps"].add(timestamp_key)
         active["frame_results"].append({
             "Timestamp": timestamp.isoformat(),
+            "Step": None if step is None else step + 1,
             "Correct": correct,
             "Total": total,
             "BaselineCorrect": baseline_correct,
@@ -1512,32 +1612,75 @@ class SimulationEngine:
         ):
             return
 
+        def _precision(counter):
+            return (counter["correct"] / counter["total"]) if counter["total"] > 0 else None
+
+        def _mae(counter):
+            return (counter["abs_err"] / counter["total"]) if counter["total"] > 0 else None
+
+        def _gain_pct(base_value, scfe_value):
+            # SCFE 相对 Baseline 的精度提升（%）
+            if base_value is None or scfe_value is None or base_value <= 0.0:
+                return None
+            return (scfe_value - base_value) / base_value * 100.0
+
+        def _miss_reduction_pct(base_counter, scfe_counter):
+            # 超差（|误差| > 容差）样本数的降幅（%）
+            base_miss = base_counter["total"] - base_counter["correct"]
+            scfe_miss = scfe_counter["total"] - scfe_counter["correct"]
+            if base_counter["total"] <= 0 or scfe_counter["total"] <= 0 or base_miss <= 0:
+                return None
+            base_rate = base_miss / base_counter["total"]
+            scfe_rate = scfe_miss / scfe_counter["total"]
+            return (base_rate - scfe_rate) / base_rate * 100.0
+
         total = active["total"]
         accuracy = (active["correct"] / total) if total > 0 else None
-        baseline_total = active["baseline_total"]
-        scfe_total = active["scfe_total"]
-        baseline_precision = (active["baseline_correct"] / baseline_total) if baseline_total > 0 else None
-        scfe_precision = (active["scfe_correct"] / scfe_total) if scfe_total > 0 else None
+        base_all, scfe_all = active["baseline"], active["scfe"]
+        base_loaded, scfe_loaded = active["baseline_loaded"], active["scfe_loaded"]
+        baseline_precision = _precision(base_all)
+        scfe_precision = _precision(scfe_all)
+        loaded_baseline_precision = _precision(base_loaded)
+        loaded_scfe_precision = _precision(scfe_loaded)
+        improvement_pct = _gain_pct(baseline_precision, scfe_precision)
+        miss_reduction_pct = _miss_reduction_pct(base_all, scfe_all)
         self._pending_prediction_accuracy = {
             "TriggerTime": active["trigger_time"],
             "WindowStart": active["window_start"],
             "WindowEnd": active["window_end"],
             "Threshold": active["threshold"],
             "ToleranceGbps": active.get("tolerance_gbps", 0.0),
+            "BaselineModel": active.get("baseline_model", "unknown"),
             "Accuracy": scfe_precision if scfe_precision is not None else accuracy,
             "AvailabilityAccuracy": accuracy,
+            # 全部链路 × 全部预测步，|预测-真值| <= 容差 的比例
             "BaselinePrecision": baseline_precision,
             "SCFEPrecision": scfe_precision,
-            "BaselineCorrect": active["baseline_correct"],
-            "BaselineTotal": baseline_total,
-            "SCFECorrect": active["scfe_correct"],
-            "SCFETotal": scfe_total,
+            "BaselineCorrect": base_all["correct"],
+            "BaselineTotal": base_all["total"],
+            "SCFECorrect": scfe_all["correct"],
+            "SCFETotal": scfe_all["total"],
+            "BaselineMAEGbps": _mae(base_all),
+            "SCFEMAEGbps": _mae(scfe_all),
+            "PrecisionImprovementPct": improvement_pct,
+            "MissReductionPct": miss_reduction_pct,
+            "Meets30PctTarget": None if improvement_pct is None else improvement_pct >= 30.0,
+            # 带载链路（预测时刻最近一帧流量 > 0）× 全部预测步
+            "LoadedBaselinePrecision": loaded_baseline_precision,
+            "LoadedSCFEPrecision": loaded_scfe_precision,
+            "LoadedTotal": scfe_loaded["total"],
+            "LoadedPrecisionImprovementPct": _gain_pct(loaded_baseline_precision, loaded_scfe_precision),
+            "LoadedMissReductionPct": _miss_reduction_pct(base_loaded, scfe_loaded),
+            # 分步精度（第 1..H 步，全部链路）
+            "BaselineStepPrecision": [_precision(c) for c in active["baseline_steps"]],
+            "SCFEStepPrecision": [_precision(c) for c in active["scfe_steps"]],
             "Correct": active["correct"],
             "Total": total,
             "EvaluatedFrames": len(active["evaluated_timestamps"]),
             "ExpectedFrames": len(active["expected_timestamps"]),
             "FrameResults": active["frame_results"],
         }
+        self._active_prediction_accuracy = None
         self._active_prediction_accuracy = None
 
     def _print_pending_prediction_accuracy(self):
@@ -1548,9 +1691,15 @@ class SimulationEngine:
         accuracy = summary.get("Accuracy")
         baseline_precision = summary.get("BaselinePrecision")
         scfe_precision = summary.get("SCFEPrecision")
-        accuracy_text = "N/A" if accuracy is None else f"{accuracy * 100:.2f}%"
-        baseline_text = "N/A" if baseline_precision is None else f"{baseline_precision * 100:.2f}%"
-        scfe_text = "N/A" if scfe_precision is None else f"{scfe_precision * 100:.2f}%"
+        def _pct(value):
+            return "N/A" if value is None else f"{value * 100:.2f}%"
+
+        def _num(value, suffix=""):
+            return "N/A" if value is None else f"{value:.2f}{suffix}"
+
+        accuracy_text = _pct(accuracy)
+        baseline_text = _pct(baseline_precision)
+        scfe_text = _pct(scfe_precision)
         logger.info(
             f"[{self.current_time}s] [LinkPredictionAccuracy] Previous macro "
             f"T={summary['TriggerTime']}s, window=[{summary['WindowStart']}s,"
@@ -1560,6 +1709,19 @@ class SimulationEngine:
             f"correct={summary['Correct']}/{summary['Total']}, "
             f"frames={summary['EvaluatedFrames']}/{summary['ExpectedFrames']}"
         )
+        logger.info(
+            f"[{self.current_time}s] [LinkPredictionAccuracy] SCFE vs Baseline({summary.get('BaselineModel')}): "
+            f"全部链路 baseline={baseline_text}, scfe={scfe_text}, "
+            f"提升={_num(summary.get('PrecisionImprovementPct'), '%')}, "
+            f"超差降幅={_num(summary.get('MissReductionPct'), '%')}, "
+            f"MAE baseline={_num(summary.get('BaselineMAEGbps'))}Gbps scfe={_num(summary.get('SCFEMAEGbps'))}Gbps | "
+            f"带载链路 baseline={_pct(summary.get('LoadedBaselinePrecision'))}, "
+            f"scfe={_pct(summary.get('LoadedSCFEPrecision'))}, "
+            f"提升={_num(summary.get('LoadedPrecisionImprovementPct'), '%')} | "
+            f"分步 baseline={[_pct(v) for v in summary.get('BaselineStepPrecision') or []]}, "
+            f"scfe={[_pct(v) for v in summary.get('SCFEStepPrecision') or []]}"
+        )
+        self._last_prediction_accuracy = summary
         self.notify_backend("link_prediction_accuracy", summary)
         
         # 将预测精度异步落库
@@ -1573,10 +1735,58 @@ class SimulationEngine:
 
 
 
+    @staticmethod
+    def _frame_satellite_geometry(features, link_index):
+        """从一帧的链路特征中取出每颗卫星的 (轨道面, 面内序号, 纬度, 经度) 与该帧时刻特征。"""
+        geo = {}
+        for row, (src, dst) in enumerate(link_index):
+            if src not in geo:
+                geo[src] = features[row, 0:4]
+            if dst not in geo:
+                geo[dst] = features[row, 5:9]
+        time_feature = float(features[0, 4]) if len(link_index) else 0.0
+        return geo, time_feature
+
+    def _align_frame_to_links(self, frame, target_links, target_pos, fallback_features):
+        """把一帧历史特征按目标链路集合重排（滑动窗口跨拓扑更新时使用）。
+
+        - 目标链路在该帧存在：直接取该帧的特征行；
+        - 目标链路在该帧不存在（拓扑更新后新建的链路）：几何列用该帧时刻两端卫星的真实位置
+          （从该帧其它链路行中取得），时刻列取该帧时刻，流量列为 0（该链路当时不存在，没有承载流量）；
+          若某颗卫星在该帧完全没有出现，几何退化为最新一帧的值。
+        """
+        features = frame.get("features")
+        links = list(frame.get("link_index", []))
+        if not isinstance(features, np.ndarray) or features.shape != (len(links), 11):
+            raise ValueError("prediction frame features/link_index mismatch")
+        if links == target_links:
+            return features
+        pos = {key: row for row, key in enumerate(links)}
+        out = np.empty((len(target_links), 11), dtype=np.float32)
+        geo, time_feature = self._frame_satellite_geometry(features, links)
+        for row, key in enumerate(target_links):
+            src_row = pos.get(key)
+            if src_row is not None:
+                out[row] = features[src_row]
+                continue
+            src, dst = key
+            base = fallback_features[target_pos[key]]
+            src_geo = geo.get(src, base[0:4])
+            dst_geo = geo.get(dst, base[5:9])
+            out[row, 0:4] = src_geo
+            out[row, 4] = time_feature
+            out[row, 5:9] = dst_geo
+            out[row, 9] = time_feature
+            out[row, 10] = 0.0
+        return out
+
     def _prediction_window_to_model_input(self):
         """
         Convert the rolling micro-cycle frame buffer into SCFE input:
             (30, link_num, 11) -> (link_num, 30, 11)
+
+        滑动窗口：以最新一帧的链路集合为准。拓扑更新后窗口不再清空，
+        旧拓扑时期的帧按链路键对齐到新链路集合（见 _align_frame_to_links）。
         """
         frames = list(self._prediction_buffer)
         expected_len = getattr(self.link_predictor, "input_len", 30)
@@ -1585,25 +1795,27 @@ class SimulationEngine:
                 f"prediction buffer length must be {expected_len}, got {len(frames)}"
             )
 
-        link_index = list(frames[0].get("link_index", []))
+        latest = frames[-1]
+        link_index = list(latest.get("link_index", []))
         if not link_index:
             raise ValueError("prediction link_index cannot be empty")
+        latest_features = latest.get("features")
+        if not isinstance(latest_features, np.ndarray) or latest_features.shape != (len(link_index), 11):
+            raise ValueError("latest prediction frame features/link_index mismatch")
+        target_pos = {key: row for row, key in enumerate(link_index)}
 
         feature_frames = []
-        for idx, frame in enumerate(frames):
-            frame_link_index = list(frame.get("link_index", []))
-            if frame_link_index != link_index:
-                raise ValueError(
-                    f"prediction link_index changed inside the 30-step window at frame {idx}"
-                )
-            features = frame.get("features")
-            if not isinstance(features, np.ndarray):
-                raise TypeError(f"prediction frame {idx} features must be a numpy.ndarray")
-            if features.shape != (len(link_index), 11):
-                raise ValueError(
-                    f"prediction frame {idx} shape must be ({len(link_index)}, 11), got {features.shape}"
-                )
-            feature_frames.append(features)
+        realigned = 0
+        for frame in frames:
+            if list(frame.get("link_index", [])) != link_index:
+                realigned += 1
+            feature_frames.append(
+                self._align_frame_to_links(frame, link_index, target_pos, latest_features)
+            )
+        if realigned:
+            logger.info(
+                f"[{self.current_time}s] [Macro] 滑动窗口跨拓扑更新：{realigned}/{len(frames)} 帧按新链路集合对齐"
+            )
 
         raw_window = np.stack(feature_frames, axis=0)
         input_window = np.transpose(raw_window, (1, 0, 2)).astype(np.float32, copy=False)
@@ -1642,34 +1854,33 @@ class SimulationEngine:
         if input_window is None or link_index is None:
             input_window, link_index = self._prediction_window_to_model_input()
         current_utc = self._current_utc()
-        current_flow_rows = []
-        with self.state_rw_lock.read_lock():
-            topo = self.topology_state
-            topology_map = (topo.new_topology or {}) if topo else {}
-            for src_id, dst_id in link_index:
-                src_key = str(src_id)
-                dst_key = str(dst_id)
-                link_attr = (topology_map.get(src_key) or {}).get(dst_key)
-                if link_attr is None:
-                    continue
-                flow_value = getattr(link_attr, "current_flow", None)
-                if flow_value is None:
-                    continue
-                try:
-                    flow_value = float(flow_value)
-                except (TypeError, ValueError):
-                    continue
-                if not math.isfinite(flow_value):
-                    continue
-                current_flow_rows.append((current_utc, src_key, dst_key, max(0.0, flow_value)))
-
-        return self.link_predictor.predict(
+        # 精度不在接口内计算：predict 只返回 SCFE 与 Baseline 预测，
+        # engine 在后续微周期真值帧到达时计算（见 _evaluate_prediction_availability_frame）。
+        prediction = self.link_predictor.predict(
             current_utc,
             input_window,
             link_index,
             step_seconds=config.MICRO_PERIOD_SECONDS,
-            current_flow_rows=current_flow_rows,
         )
+        self._apply_last_precision_to_prediction(prediction)
+        return prediction
+
+    def _apply_last_precision_to_prediction(self, prediction):
+        """把最近一个已完成窗口的 Baseline/SCFE 精度回填到预测结果的 LinksPredTopology。
+
+        本次预测的真值尚未到达，回填的是上一窗口的 engine 评估结果，
+        保证推送给前端的 BaselinePrecision / SCFEPrecision 不是 0 占位。
+        """
+        summary = self._last_prediction_accuracy
+        if not isinstance(prediction, dict) or not summary:
+            return
+        fields = {
+            "BaselinePrecision": float(summary.get("LoadedBaselinePrecision") or 0.0),
+            "SCFEPrecision": float(summary.get("LoadedSCFEPrecision") or 0.0),
+        }
+        for step in prediction.get("LinksPredTopology") or []:
+            if isinstance(step, dict):
+                step.update(fields)
 
     def topology_reconstruction_execution(self, predicted_links=None):
         """
@@ -1821,10 +2032,6 @@ class SimulationEngine:
                     f"耗时 {(time.time() - t_start) * 1000:.2f} ms"
                 )
                 
-                # ==========================================
-                # [新增]：推送拓扑重构结果至前端，并调用 Celery 异步落库
-                # 注意：这里传 _last_topology_reconstruction_result 字典，因为它包含 TopDifference/TopQualities 等关键指标
-                # ==========================================
                 # ========== 发送关键指标 =============
                 try:
                     # 唯一数据源：统一使用 db_services 中的 IQR 统计口径
@@ -1841,28 +2048,14 @@ class SimulationEngine:
                 reconstruction_dict = self._last_topology_reconstruction_result
                 if reconstruction_dict:
                     self.notify_backend("topology_reconstruction_result", reconstruction_dict)
-                    try:
-                        def _recursive_dict(obj):
-                            if hasattr(obj, "dict"):
-                                return _recursive_dict(obj.dict(by_alias=True))
-                            elif isinstance(obj, dict):
-                                return {k: _recursive_dict(v) for k, v in obj.items()}
-                            elif isinstance(obj, list):
-                                return [_recursive_dict(v) for v in obj]
-                            return obj
-                                
-                        safe_dict = _recursive_dict(reconstruction_dict)  # 化解嵌套的复杂对象为基石 dict
-
-                        from simulation_api.db_services import save_reconstruction_results
-                        save_reconstruction_results.delay(safe_dict)
-                    except Exception as e:
-                        logger.error(f"[{self.current_time}s] 拓扑重构结果异步落库异常: {e}")
 
                 self._print_macro_snapshot()
                 self._print_topology_reconstruction_result(self._last_topology_reconstruction_result)
                 self._start_prediction_accuracy_if_applicable(
                     predicted_links,
                     self._last_topology_reconstruction_result,
+                    input_window=input_window,
+                    link_index=link_index,
                 )
                 topology_update = 0
                 if isinstance(self._last_topology_reconstruction_result, dict):
@@ -1870,10 +2063,10 @@ class SimulationEngine:
                         self._last_topology_reconstruction_result.get("TopologyUpdate", 0) or 0
                     )
                 if topology_update != 0:
-                    self._prediction_buffer.clear()
+                    # 滑动窗口：不再清空预测窗口；下一个宏周期按新链路集合对齐历史帧后直接预测
                     logger.info(
                         f"[{self.current_time}s] [Macro] TopologyUpdate=1，"
-                        "清空预测窗口，进入新拓扑 150s 冷启动"
+                        "保留滑动窗口，下一宏周期按新拓扑对齐后继续预测"
                     )
 
 

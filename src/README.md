@@ -102,7 +102,7 @@ flowchart TD
 | link_prediction_result | 宏周期预测完成后 | ConstellationId, Inference_time, LinksPredTopology, msg, chunk_index, total_chunks | 引擎会做热点链路筛选并按 5 个预测步长分片。 |
 | link_prediction_accuracy | 宏周期窗口精度结算后 | TriggerTime, WindowStart, WindowEnd, Threshold, Accuracy, Correct, Total, EvaluatedFrames, ExpectedFrames, FrameResults | 链路可用率分类精度统计。 |
 | TOPOLOGY_METRICS | 拓扑重构产出后 | TopQualities | 拓扑质量核心指标。 |
-| topology_reconstruction_result | 拓扑重构完成后 | 重构结果对象原样透传（含 TopQualities/TopDifference 等） | 用于重构详情展示。 |
+| topology_reconstruction_result | 拓扑重构完成后 | ConstellationId, Timestamp, TopologyId, TopologyUpdate, TopQualities, TopDifference 等 | 用于重构详情展示；消息不包含大型 `newTopology`，拓扑变化仍通过 `topology_state_update` 及 `TopDifference` 推送。 |
 | capacity_evaluation | 拓扑重构后容量评估完成 | Capacity, Availability, Verdict 及评估窗口信息 | 表 2-20 评估结果。 |
 | key_metrics | 宏周期完成后 | gw, delta | 关键指标看板聚合数据。 |
 
@@ -111,6 +111,11 @@ flowchart TD
 1. 对 topology_state_update 与 link_prediction_result 做分片重组后再渲染，避免闪烁与重复绘制。
 2. node_state_update 采用整帧覆盖写入，避免增量错位导致的节点状态漂移。
 3. 若 key_metrics 缺失，前端应允许显示占位值，避免阻塞主面板渲染。
+4. 重连后可通过 `GET /api/simulation/topology-reconstruction/latest?simulation_id=sim_3600` 获取该运行实例的最近一次重构摘要；尚未完成重构时 `reconstruction` 为 null。
+
+容量评估最新结果接口按 `constellation_id` 严格查找，不借用其他星座的结果；无结果时返回 404。前端按星座隔离实时消息和缓存，其他指标随最新报告更新；容量提升率仅显示达到 20% 的结果，未达标时保留并标记上次达标值，无达标历史时显示 `--`。验收表中未达标的容量提升率实测值隐藏，结果显示“等待评估值”，验收通过项统计仍按当前报告计算。旧版本的缓存来源无法确认，新版不再读取这些缓存。
+
+实时拓扑、链路和节点状态保留在引擎内存中，分别通过 `topology_state_update` 和 `node_state_update` 推送，不再写入实时链路和节点状态表或提交对应落库任务。拓扑重构结果同样保留在内存并推送前端，不提交落库任务；预测结果的落库行为不受影响。依赖实时链路状态表的离线预测评估无法读取新的实时记录。依赖数据库中拓扑重构快照的平均决策时间指标不会包含新的重构结果。
 
 ## 链路物理
 

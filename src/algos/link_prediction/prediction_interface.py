@@ -5,9 +5,7 @@ import time
 import torch
 import numpy as np
 from datetime import datetime, timedelta, timezone
-from itertools import chain
 from math import ceil, isfinite
-from threading import Thread
 
 _THIS_FILE     = os.path.abspath(__file__)
 _LINK_PRED_DIR = os.path.dirname(_THIS_FILE)
@@ -18,7 +16,8 @@ if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
 from src.algos.link_prediction.delay_jitter import estimate_delay_jitter
-from src.algos.link_prediction.baseline import MovingAverageBaseline
+# baseline.py 中沿用原类名 MovingAverageBaseline，内部为轻量 LSTM 基线（无权重时退回滑动平均）
+from src.algos.link_prediction.baseline import MovingAverageBaseline as BaselineLSTM
 from src.algos.link_prediction.src.scfe_model import SCFE_without_Future_Clean
 # from src.algos.link_prediction.src.classifier_model import LinkActivityClassifier
 import src.config as config
@@ -32,13 +31,35 @@ class LinkPredictor:
     
     输出未来6个时间步的链路状态，格式符合 LinksPredTopology 接口规范。
     模型仍使用 output_len=30 训练的权重，取前6步输出。
+
+    同一输入窗口上同时推理 SCFE 与 Baseline LSTM，两者的逐链路、逐步流量预测（Gbps）
+    一并返回给 engine：
+        _debug_info["flow_forecasts_gbps"] = {
+            "link_index"    : [(src, dst), ...],             # 行顺序
+            "scfe"          : ndarray (link_num, OUTPUT_STEPS)，Gbps
+            "baseline"      : ndarray (link_num, OUTPUT_STEPS)，Gbps
+            "baseline_model": "LightLSTM" | "MovingAverage"  # 实际使用的基线
+        }
+    接口内不再计算精度（不再起后台线程轮询数据库），精度统一由 engine 在真值帧到达时计算。
     """
 
     FLOW_NORM_FACTOR        = float(getattr(config, "MAX_LINK_SPEED_GBPS", 100.0))  # 与输入特征 flow/MAX_LINK_SPEED_GBPS 同一归一化
     LINK_AVAILABILITY_ALPHA = 0.5
     JITTER_WINDOW_SECONDS   = 15.0
-    FLOW_TOLERANCE_GBPS     = {"432": 8.5, "3600": 18.0}
+    # 流量命中容差：两个星座统一取额定速率（MAX_LINK_SPEED_GBPS = 100）的 1% = 1.0 Gbps（原 3600=2.0，432=8.5）
+    FLOW_TOLERANCE_GBPS     = {"432": 1.0, "3600": 1.0}
     JITTER_TOLERANCE_MS     = 0.001
+    # SCFE 输出后处理开关（按星座）。必须与该星座权重的训练方式一致：
+    #   3600：权重按"无后处理"重新训练 → False（离线：带后处理 66.34%，无后处理 69.19%）
+    #   432 ：仍是旧环境权重、训练时带后处理 → True（重新训练后按新权重的训练方式修改）
+    SCFE_POSTPROCESS        = {"3600": True, "432": True}
+    # SCFE 增量输出开关（按星座）：True 表示权重按"增量输出"训练，预测 = 最后一帧流量 + 模型输出。
+    # 必须与权重一致：432 当前用 delta 版权重 → True；3600 为普通权重 → False。
+    SCFE_DELTA_OUTPUT       = {"3600": True, "432": True}
+    # 对比基线选择："moving_average"（平台原有算法：30 帧递归滑动平均，默认）
+    #             "lstm"          （轻量 LSTM 基线，权重 models-weights/LightLSTM_baseline_{星座}.pth）
+    # 只影响送给 engine 计分的 baseline 预测，SCFE 与 engine 计分逻辑不受影响。
+    BASELINE_MODEL          = "moving_average"
     INPUT_STEPS             = 30
     OUTPUT_STEPS            = 6      # 对外输出的时间步数
     TIME_STEP_SECONDS       = float(getattr(config, "MICRO_PERIOD_SECONDS", 5))
@@ -94,9 +115,18 @@ class LinkPredictor:
             print(f"[LinkPredictor] 警告: 回归器权重不存在")
         self.model.to(self.device)
         self.model.eval()
-        self.baseline = MovingAverageBaseline(
-            input_len=self.INPUT_STEPS, input_dim=11, output_len=self.OUTPUT_STEPS, output_dim=1
+        # Baseline LSTM：与 SCFE 用同一输入窗口、同一归一化（flow / MAX_LINK_SPEED_GBPS）
+        self.baseline = BaselineLSTM(
+            input_len=self.INPUT_STEPS, input_dim=11, output_len=self.OUTPUT_STEPS, output_dim=1,
+            constellation_id=self.constellation_id,
         ).to(self.device).eval()
+        if self.BASELINE_MODEL not in ("moving_average", "lstm"):
+            raise ValueError(f"BASELINE_MODEL 只能是 'moving_average' 或 'lstm'，当前为 {self.BASELINE_MODEL!r}")
+        if self.BASELINE_MODEL == "moving_average":
+            # baseline.py 在 use_lstm=False 时走原有的递归滑动平均分支；LSTM 权重仍保留，可随时切回
+            self.baseline.use_lstm = False
+        self.baseline_model_name = "LightLSTM" if getattr(self.baseline, "use_lstm", False) else "MovingAverage"
+        print(f"[LinkPredictor] Baseline 模型: {self.baseline_model_name}")
         print(
             f"[LinkPredictor] device={self.device}, "
             f"batch_size={self.inference_batch_size}"
@@ -133,6 +163,14 @@ class LinkPredictor:
                 out = model(xb[start:stop])
                 outputs.append(out[:, :self.OUTPUT_STEPS, 0].detach().cpu())
         return torch.cat(outputs, dim=0).numpy()
+
+    def _predict_baseline_flow(self, xb, batch_size):
+        """调用 Baseline LSTM，返回 (link_num, OUTPUT_STEPS) 的流量预测，单位 Gbps。"""
+        max_cap = float(config.MAX_LINK_SPEED_GBPS)
+        baseline_norm = self._predict_regression_batches(xb, batch_size, self.baseline)
+        if not np.all(np.isfinite(baseline_norm)):
+            baseline_norm = np.where(np.isfinite(baseline_norm), baseline_norm, 0.0)
+        return np.clip(baseline_norm * max_cap, 0.0, max_cap)
 
     @staticmethod
     def _flow_snapshot_time(value):
@@ -455,114 +493,6 @@ class LinkPredictor:
         ]
         return evaluated
 
-    def _schedule_flow_evaluation(self, prediction, issued_at):
-        try:
-            from django.apps import apps
-        except ModuleNotFoundError:
-            return
-        if apps.ready:
-            Thread(
-                target=self._await_current_flows,
-                args=(prediction, issued_at),
-                name="link-flow-evaluation",
-                daemon=True,
-            ).start()
-
-    def _await_current_flows(self, prediction, issued_at):
-        from django.db import DatabaseError, connections
-        from simulation_api.models import SimRealtimeLinkState
-
-        target_times = [self._flow_snapshot_time(value) for value in prediction["Timestamp"]]
-        flow_scores = prediction["FlowEvaluation"]
-        jitter_scores = prediction["JitterEvaluation"]
-        if len(set(target_times)) != len(target_times):
-            prediction.update(self._evaluation_output(
-                prediction, dict(flow_scores, status="invalid_timestamps"),
-                dict(jitter_scores, status="invalid_timestamps"),
-            ))
-            return
-
-        snapshots = SimRealtimeLinkState.objects.filter(
-            constellation_id=prediction["ConstellationId"],
-            timestamp__in=target_times,
-            created_at__gte=issued_at,
-        )
-        first_snapshot = snapshots.filter(timestamp=target_times[0])
-        history_times = [
-            self._flow_snapshot_time(value)
-            for value in prediction["_debug_info"]["jitter_forecasts"]["history_timestamps"]
-        ]
-        history = SimRealtimeLinkState.objects.filter(
-            constellation_id=prediction["ConstellationId"], timestamp__in=history_times
-        )
-        step_seconds = prediction["TimeStepSeconds"]
-        poll_interval = max(0.25, min(step_seconds, 5.0))
-        deadline = time.monotonic() + step_seconds * len(target_times) + 30.0
-
-        try:
-            while flow_scores["status"] == "pending" or jitter_scores["status"] == "pending":
-                expired = time.monotonic() >= deadline
-                try:
-                    if jitter_scores["status"] == "pending":
-                        # 等下一微周期有记录，降低把同一时刻的重构快照当作首步真值的风险。
-                        next_time = target_times[min(1, len(target_times) - 1)]
-                        if expired or (
-                            snapshots.filter(timestamp=next_time).exists()
-                            and first_snapshot.exists()
-                            and history.values_list("timestamp", flat=True).distinct().count() == len(history_times)
-                        ):
-                            rows = chain(self._current_flow_values(first_snapshot), self._current_flow_values(history))
-                            prediction.update(self._evaluate_prediction(
-                                prediction, rows, score_flow=False, score_jitter=True
-                            ))
-                            flow_scores = prediction["FlowEvaluation"]
-                            jitter_scores = prediction["JitterEvaluation"]
-                            tolerance_scores = jitter_scores["tolerance_evaluation"]
-                            logger.info(
-                                "首步抖动评估 %s %s：%s，配对 %s/%s，Baseline WAPE=%s，SCFE WAPE=%s，"
-                                "Baseline 超差=%s，SCFE 超差=%s，超差降幅=%s%%，达到30%%=%s",
-                                prediction["ConstellationId"], jitter_scores["target_timestamp"],
-                                tolerance_scores["status"], tolerance_scores["matched_samples"],
-                                tolerance_scores["expected_samples"], jitter_scores["baseline_wape"],
-                                jitter_scores["scfe_wape"], tolerance_scores["baseline_misses"],
-                                tolerance_scores["scfe_misses"], tolerance_scores["improvement_pct"],
-                                tolerance_scores["meets_30_pct_target"],
-                            )
-                    if flow_scores["status"] == "pending" and (
-                        expired or (
-                            snapshots.filter(timestamp=target_times[-1]).exists()
-                            and snapshots.values_list("timestamp", flat=True).distinct().count() == len(target_times)
-                        )
-                    ):
-                        prediction.update(self._evaluate_prediction(
-                            prediction, self._current_flow_values(snapshots), score_flow=True, score_jitter=False
-                        ))
-                        flow_scores = prediction["FlowEvaluation"]
-                        tolerance_scores = flow_scores["tolerance_evaluation"]
-                        logger.info(
-                            "全网流量评估 %s %s：%s，配对 %s/%s，Baseline WAPE=%s，SCFE WAPE=%s，"
-                            "首步 Baseline 超差=%s，SCFE 超差=%s，超差降幅=%s%%，达到30%%=%s",
-                            prediction["ConstellationId"], prediction["Timestamp"][0], flow_scores["status"],
-                            flow_scores["matched_samples"], flow_scores["expected_samples"],
-                            flow_scores["baseline_wape"], flow_scores["scfe_wape"], tolerance_scores["baseline_misses"],
-                            tolerance_scores["scfe_misses"], tolerance_scores["improvement_pct"],
-                            tolerance_scores["meets_30_pct_target"],
-                        )
-                except DatabaseError:
-                    connections.close_all()
-                    if expired:
-                        if flow_scores["status"] == "pending":
-                            flow_scores = dict(flow_scores, status="database_unavailable")
-                        if jitter_scores["status"] == "pending":
-                            jitter_scores = dict(jitter_scores, status="database_unavailable")
-                        prediction.update(self._evaluation_output(prediction, flow_scores, jitter_scores))
-                        logger.warning("链路评估未能读取 CurrentFlow：%s", prediction["Timestamp"][0])
-                        return
-                if flow_scores["status"] == "pending" or jitter_scores["status"] == "pending":
-                    time.sleep(poll_interval)
-        finally:
-            connections.close_all()
-
     def _simple_step1_metrics(self, baseline, scfe, actual, tolerance, unit):
         baseline = np.asarray(baseline, dtype=np.float64)
         scfe = np.asarray(scfe, dtype=np.float64)
@@ -735,6 +665,10 @@ class LinkPredictor:
         """
         预测未来6个时间步的链路状态。
 
+        current_flow_rows 仅为兼容旧调用保留，已不再使用：接口内不计算精度，
+        SCFE 与 Baseline 的预测结果通过 _debug_info["flow_forecasts_gbps"] 返回，
+        由 engine 在真值帧到达后单独发布精度汇总，不回填此预测结果。
+
         Returns:
             output_interface: 符合接口规范的预测结果字典，包含6个时间步的拓扑
         """
@@ -762,7 +696,6 @@ class LinkPredictor:
 
         max_cap = float(config.MAX_LINK_SPEED_GBPS)
         batch_size = self.inference_batch_size
-        issued_at = datetime.now(timezone.utc)
         start_time = time.perf_counter()
 
         # 提取历史特征
@@ -834,22 +767,32 @@ class LinkPredictor:
         regression_ms = (time.perf_counter() - regression_start) * 1000.0
 
         post_start = time.perf_counter()
-        if not np.all(np.isfinite(pred_norm)):
+        valid_prediction = np.isfinite(pred_norm)
+        if not np.all(valid_prediction):
             pred_norm = np.where(np.isfinite(pred_norm), pred_norm, 0.0)
+        if bool(self.SCFE_DELTA_OUTPUT.get(self.constellation_id, False)):
+            # 增量输出权重：模型给出的是相对最后一帧（归一化流量）的修正量
+            pred_norm = pred_norm + np.asarray(input_window[:, -1, 10], dtype=np.float32)[:, np.newaxis]
 
         raw_pred_flow = np.maximum(pred_norm * self.FLOW_NORM_FACTOR, 0.0)
 
-        # 极值压制：不超过历史最大值的 1.2 倍
-        bounded_pred_flow = np.minimum(raw_pred_flow, hist_max[:, np.newaxis] * 1.2)
-
-        # 有条件 T-1 平滑：仅对 T-1 高值链路应用
-        HIST_ALPHA = 0.5
-        hist_last_column = hist_last[:, np.newaxis]
-        pred_flow = np.where(
-            hist_last_column > 2.0,
-            HIST_ALPHA * hist_last_column + (1.0 - HIST_ALPHA) * bounded_pred_flow,
-            bounded_pred_flow,
-        )
+        if isinstance(self.SCFE_POSTPROCESS, dict):
+            use_postprocess = bool(self.SCFE_POSTPROCESS.get(self.constellation_id, False))
+        else:
+            use_postprocess = bool(self.SCFE_POSTPROCESS)
+        if use_postprocess:
+            # 旧后处理（默认关闭）：极值压制 + 有条件 T-1 平滑
+            bounded_pred_flow = np.minimum(raw_pred_flow, hist_max[:, np.newaxis] * 1.2)
+            HIST_ALPHA = 0.5
+            hist_last_column = hist_last[:, np.newaxis]
+            pred_flow = np.where(
+                hist_last_column > 2.0,
+                HIST_ALPHA * hist_last_column + (1.0 - HIST_ALPHA) * bounded_pred_flow,
+                bounded_pred_flow,
+            )
+        else:
+            # 直接使用模型输出（当前权重按"无后处理"训练），下方统一裁剪到 [0, max_cap]
+            pred_flow = raw_pred_flow
 
         # # 后置概率验证
         # active_prob_active = active_prob[active_mask][:, np.newaxis]
@@ -868,10 +811,11 @@ class LinkPredictor:
         #     print(f"[LinkPredictor] Stage2 后置验证抑制={suppressed}条")
 
         post_ms = (time.perf_counter() - post_start) * 1000.0
+        valid_prediction &= np.isfinite(pred_flow)
         pred_flow = np.clip(pred_flow, 0.0, max_cap)
 
         baseline_start = time.perf_counter()
-        baseline_flow = self._predict_regression_batches(xb, batch_size, self.baseline) * max_cap
+        baseline_flow = self._predict_baseline_flow(xb, batch_size)
         baseline_ms = (time.perf_counter() - baseline_start) * 1000.0
 
         derive_start = time.perf_counter()
@@ -925,6 +869,12 @@ class LinkPredictor:
             history_timestamps, history_flow, effective_step_seconds,
             target_propagation_ms=target_propagation, history_propagation_ms=history_propagation,
         )
+        valid_rates = np.all(np.isfinite(rates)) and np.all((rates >= 0.0) & (rates <= max_cap))
+        if not valid_rates:
+            logger.warning("Non-finite or out-of-range link rates; network average rate unavailable")
+        network_mean_rate = float(np.mean(rates, dtype=np.float64)) if valid_rates else None
+        jitter_window_steps = ceil(self.JITTER_WINDOW_SECONDS / effective_step_seconds)
+        partial_jitter_steps = []
 
         loaded = np.isfinite(hist_last) & (hist_last > 0.0)
         eligible_count = int(np.count_nonzero(loaded))
@@ -934,8 +884,10 @@ class LinkPredictor:
                 self.FLOW_TOLERANCE_GBPS[self.constellation_id], "Gbps", eligible_count,
             ),
         }
+        jitter_tolerance = self._pending_tolerance(self.JITTER_TOLERANCE_MS, "ms", eligible_count)
+        jitter_tolerance["status"] = "not_evaluated"
         jitter_scores = {
-            "status": "pending" if eligible_count else "no_loaded_links",
+            "status": "not_evaluated",
             "evaluated_step": 1,
             "target_timestamp": step_timestamps[0],
             "eligible_links": eligible_count,
@@ -944,7 +896,7 @@ class LinkPredictor:
             "scfe_wape": None,
             "improvement_pct": None,
             "meets_30_pct_target": None,
-            "tolerance_evaluation": self._pending_tolerance(self.JITTER_TOLERANCE_MS, "ms", eligible_count),
+            "tolerance_evaluation": jitter_tolerance,
         }
         # ── 组装输出 ──────────────────────────────────────────────────────────
         output_interface = {
@@ -966,6 +918,7 @@ class LinkPredictor:
                     "link_index": normalized_links,
                     "baseline": baseline_flow,
                     "scfe": pred_flow,
+                    "baseline_model": self.baseline_model_name,
                 },
                 "flow_evaluation": flow_scores,
                 "jitter_forecasts": {
@@ -984,14 +937,41 @@ class LinkPredictor:
         # 每个时间步单独组装一个 Topology 快照
         for step in range(self.OUTPUT_STEPS):
             step_topology = {}
+            step_heat = pred_heat[:, step]
+            network_health = {
+                "Availability": None,
+                "CongestionResilience": None,
+                "MeanAchievableRateGbps": network_mean_rate,
+                "NominalRateGbps": max_cap,
+                "MeanDelayJitterMs": None,
+                "MaxDelayJitterMs": None,
+                "JitterValidLinkCount": 0,
+                "JitterTotalLinkCount": link_num,
+            }
+            if np.all(valid_prediction[:, step]) and np.all(np.isfinite(step_heat)):
+                network_headroom_score = float(np.mean(1.0 - step_heat, dtype=np.float64) * 100.0)
+                network_health["Availability"] = float(np.mean(pred_availability[:, step], dtype=np.float64))
+                network_health["CongestionResilience"] = 1.0 - float(np.count_nonzero(step_heat > 0.8)) / link_num
+            else:
+                logger.warning("Non-finite link prediction in step %s; network heat summaries unavailable", step)
+                network_headroom_score = None
+
+            step_jitter = scfe_jitter[:, step]
+            window_start = max(0, step + 1 - jitter_window_steps)
+            valid_jitter = (np.isfinite(step_jitter) & (step_jitter >= 0.0)
+                            & np.all(valid_prediction[:, window_start:step + 1], axis=1))
+            valid_jitter_count = int(np.count_nonzero(valid_jitter))
+            network_health["JitterValidLinkCount"] = valid_jitter_count
+            if valid_jitter_count:
+                available_jitter = step_jitter[valid_jitter]
+                network_health["MeanDelayJitterMs"] = float(np.mean(available_jitter, dtype=np.float64))
+                network_health["MaxDelayJitterMs"] = float(np.max(available_jitter))
+            if valid_jitter_count < link_num:
+                partial_jitter_steps.append((step, valid_jitter_count, link_num))
 
             for i, (src_sat_id, dst_sat_id) in enumerate(link_index):
                 src_key = str(src_sat_id)
                 dst_key = str(dst_sat_id)
-
-                if src_key in step_topology and len(step_topology[src_key]) >= 4:
-                    continue
-                
 
                 # 真值到齐前使用浮点占位，评分状态见 FlowEvaluation.tolerance_evaluation。
                 jitter_ms = float(scfe_jitter[i, step])
@@ -1001,7 +981,10 @@ class LinkPredictor:
                     "SignalIntensity"  : 0.0,
                     "Delay"            : 0.0,
                     "AchievableRate"   : 0.0,
+                    "AchievableRateValid": False,
                     "DelayJitter"      : jitter_ms if isfinite(jitter_ms) else 0.0,
+                    "DelayJitterValid" : bool(valid_jitter[i]),
+                    "PredictionValid"  : bool(valid_prediction[i, step]),
                     "LoadFluctuation"  : 0.0,
                     "Capacity"         : float(pred_capacity[i, step]),
                     "Survival"         : survival,
@@ -1014,15 +997,21 @@ class LinkPredictor:
                     step_topology[src_key] = []
                 step_topology[src_key].append([dst_key, link_state_vector])
 
-            # TODO 计算整个链路上的精度指标
-            baseline_precision,scfe_precision = 0.0,0.0
+            # 精度由 engine 计算后回填，这里只占位
+            baseline_precision, scfe_precision = 0.0, 0.0
 
             output_interface["LinksPredTopology"].append({
                 "Timestamp": step_timestamps[step],
                 "Topology" : step_topology,
                 "BaselinePrecision":baseline_precision,
                 "SCFEPrecision":scfe_precision,
+                "NetworkAverageHeadroomScore": network_headroom_score,
+                "NetworkHealth": network_health,
             })
+
+        if partial_jitter_steps:
+            logger.warning("Network jitter uses valid links (step, valid, total): %s; other estimates unavailable",
+                           partial_jitter_steps)
 
         format_ms = (time.perf_counter() - format_start) * 1000.0
         total_time = time.perf_counter() - start_time
@@ -1050,9 +1039,5 @@ class LinkPredictor:
                 f"format={format_ms:.2f}ms, total={total_time * 1000.0:.2f}ms"
             )
 
-        if current_flow_rows is not None:
-            return self.evaluate_prediction_simple(output_interface, current_flow_rows)
-
-        # 简化模式：不再在接口内启动后台线程轮询数据库。
-        # 若需要精度评估，请调用方在拿到首步真值后显式调用 evaluate_prediction_simple。
+        # 不在接口内计算精度：SCFE 与 Baseline 预测随结果返回，由 engine 评估。
         return output_interface

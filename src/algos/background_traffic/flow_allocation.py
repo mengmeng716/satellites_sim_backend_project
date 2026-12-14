@@ -50,10 +50,18 @@ def allocate_upload_flows(
     if len(sat_lats) == 0:
         return upload
 
+    background = config.BACKGROUND_TRAFFIC_OVERRIDES.get(
+        config.CONSTELLATION_ID, {}
+    )
+
     max_range = float(
         max_slant_range_km
         if max_slant_range_km is not None
-        else getattr(config, "MAX_SLANT_RANGE_KM", 1200.0)
+        # else getattr(config, "MAX_SLANT_RANGE_KM", 1200.0)
+        else background.get(
+            "max_slant_range_km",
+            getattr(config, "MAX_SLANT_RANGE_KM", 1200.0),
+        )
     )
 
     for lat, lon, flow in zip(cell_lats, cell_lons, cell_flows):
